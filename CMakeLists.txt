@@ -1,66 +1,121 @@
 cmake_minimum_required(VERSION 3.30)
-project(untitled3 LANGUAGES CXX)
+project(arc_engine LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD 20 CACHE STRING "C++ standard")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# По умолчанию собираем в Release, если не указано иное
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
+    set(CMAKE_BUILD_TYPE Debug CACHE STRING "" FORCE)
 endif()
 
-add_executable(untitled3
-        main.cpp
-        Core/GrahpCore.hpp
-        Core/arc.hpp
-        Core/bake.hpp
-        Core/bake_fusion.hpp
-        Core/arc_core.hpp
-)
+option(ARC_SANITIZE "ASan + UBSan" OFF)
+option(ARC_TSAN     "ThreadSanitizer" OFF)
+option(ARC_LTO      "LTO в Release" ON)
+option(ARC_NATIVE   "-march=native (только для локального бенча)" OFF)
+option(ARC_WERROR   "warnings as errors" OFF)
+option(ARC_TESTS    "тесты" ON)
+option(ARC_BENCH    "бенчмарк" OFF)
 
-
-target_include_directories(untitled3 PRIVATE Core)
-
-# 1. Включаем IPO / LTO (Link Time Optimization) — критично для шаблонов и .hpp
-include(CheckIPOSupported)
-check_ipo_supported(RESULT ipo_supported OUTPUT error)
-if(ipo_supported)
-    set_property(TARGET untitled3 PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+if(ARC_SANITIZE AND ARC_TSAN)
+    message(FATAL_ERROR "ASan и TSan несовместимы — разные build-каталоги")
+endif()
+if((ARC_SANITIZE OR ARC_TSAN) AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    message(FATAL_ERROR "Санитайзеры в Release: NDEBUG убьёт assert, -O3 испортит стектрейсы")
 endif()
 
-# 2. Агрессивные флаги оптимизации только для Release-сборки
+# ── ядро: header-only, переиспользуется тестами/бенчом/cf-таргетами ──
+add_library(arc INTERFACE
+        tests/compile_fail/seam_device_reads_host.cpp
+        tests/compile_fail/seam_host_reads_device.cpp
+        tests/compile_fail/bind_root_wrong_type.cpp
+        tests/compile_fail/moveonly_bake_output.cpp)
+target_include_directories(arc INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/Core)
+target_compile_features(arc INTERFACE cxx_std_20)
+
+add_library(arc_warnings INTERFACE)
 if(MSVC)
-    target_compile_options(untitled3 PRIVATE
-            $<$<CONFIG:Release>:
-            /O2            # Максимальная скорость
-            /Ob3           # Агрессивный инлайнинг
-            /Oi            # Встроенные функции процессора (intrinsics)
-            /Ot            # Приоритет скорости над размером
-            /GL            # Оптимизация всей программы
-            /arch:AVX2     # Векторизация (можно заменить на AVX512, если CPU тянет)
-            /fp:fast       # Быстрая математика с плавающей точкой
-            >
-    )
-    target_link_options(untitled3 PRIVATE
-            $<$<CONFIG:Release>:/LTCG>
-    )
+    target_compile_options(arc_warnings INTERFACE /W4 /permissive-)
+    if(ARC_WERROR)
+        target_compile_options(arc_warnings INTERFACE /WX)
+    endif()
 else()
-    # GCC / Clang
-    target_compile_options(untitled3 PRIVATE
-            $<$<CONFIG:Release>:
-            -O3                 # Максимальный уровень оптимизации и автовекторизация
-            -march=native       # Заточка под инструкции именно твоего процессора (AVX2/AVX-512)
-            -mtune=native       # Планирование инструкций под микроархитектуру твоего CPU
-            -flto=auto          # Многопоточная оптимизация на этапе линковки
-            -fno-math-errno     # Убирает лишние проверки ошибок в math.h
-            -funroll-loops      # Разворачивание циклов (ускоряет обход графов)
-            >
-    )
-    target_link_options(untitled3 PRIVATE
-            $<$<CONFIG:Release>:-flto=auto>
-    )
+    target_compile_options(arc_warnings INTERFACE
+            -Wall -Wextra -Wpedantic -Wshadow -Wnon-virtual-dtor -Wcast-align)
+    if(ARC_WERROR)
+        target_compile_options(arc_warnings INTERFACE -Werror)
+    endif()
 endif()
 
-# Отключаем assert'ы в Release
-target_compile_definitions(untitled3 PRIVATE $<$<CONFIG:Release>:NDEBUG>)
+# ── санитайзеры: -O1 -g, без LTO, assert живы ──
+add_library(arc_san INTERFACE)
+if(ARC_SANITIZE)
+    if(MSVC)
+        target_compile_options(arc_san INTERFACE /fsanitize=address /Zi /Od)
+        target_link_options(arc_san INTERFACE /INCREMENTAL:NO)
+    else()
+        target_compile_options(arc_san INTERFACE
+                -fsanitize=address,undefined -fno-sanitize-recover=all
+                -fno-omit-frame-pointer -g -O1)
+        target_link_options(arc_san INTERFACE -fsanitize=address,undefined)
+    endif()
+elseif(ARC_TSAN AND NOT MSVC)
+    target_compile_options(arc_san INTERFACE
+            -fsanitize=thread -fno-omit-frame-pointer -g -O1)
+    target_link_options(arc_san INTERFACE -fsanitize=thread)
+endif()
+
+# ── тесты (имя таргета сохранено, чтобы не ломать run-конфиг CLion) ──
+add_executable(untitled3 main.cpp)
+add_executable(arc_tests ALIAS untitled3)
+target_link_libraries(untitled3 PRIVATE arc arc_warnings arc_san)
+
+# ── Release-оптимизации: только когда не санитайзеры ──
+if(NOT ARC_SANITIZE AND NOT ARC_TSAN)
+    if(ARC_LTO)
+        include(CheckIPOSupported)
+        check_ipo_supported(RESULT ipo_ok OUTPUT ipo_err)
+        if(ipo_ok)
+            set_property(TARGET untitled3 PROPERTY
+                    INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        endif()
+    endif()
+    if(MSVC)
+        target_compile_options(untitled3 PRIVATE $<$<CONFIG:Release>:/O2 /Ob3 /Oi>)
+    else()
+        target_compile_options(untitled3 PRIVATE $<$<CONFIG:Release>:-O3>)
+        if(ARC_NATIVE)
+            target_compile_options(untitled3 PRIVATE
+                    $<$<CONFIG:Release>:-march=native -mtune=native>)
+        endif()
+    endif()
+endif()
+
+if(ARC_TESTS)
+    enable_testing()
+    add_test(NAME unit COMMAND untitled3)
+    set_tests_properties(unit PROPERTIES ENVIRONMENT
+            "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1"
+            "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1"
+            "TSAN_OPTIONS=halt_on_error=1")
+
+    # тест зелёный, когда сборка ПАДАЕТ
+    foreach(f seam_device_reads_host seam_host_reads_device
+            bind_root_wrong_type moveonly_bake_output)
+        add_executable(cf_${f} EXCLUDE_FROM_ALL tests/compile_fail/${f}.cpp)
+        target_link_libraries(cf_${f} PRIVATE arc)
+        add_test(NAME cf_${f}
+                COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                --target cf_${f} --config $<CONFIG>)
+        set_tests_properties(cf_${f} PROPERTIES WILL_FAIL TRUE)
+    endforeach()
+endif()
+
+if(ARC_BENCH)
+    add_executable(arc_bench bench/bench.cpp)
+    target_link_libraries(arc_bench PRIVATE arc)
+    if(NOT MSVC)
+        target_compile_options(arc_bench PRIVATE -O3)
+    endif()
+endif()

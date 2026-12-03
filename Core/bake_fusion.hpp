@@ -1,7 +1,7 @@
 #ifndef BAKE_FUSION_HPP
 #define BAKE_FUSION_HPP
 
-#include "bake.hpp"
+#include "../bake.hpp"
 
 namespace bake {
 
