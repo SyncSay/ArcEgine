@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 project(arc_engine LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20 CACHE STRING "C++ standard")
+set(CMAKE_CXX_STANDARD 23 CACHE STRING "C++ standard")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -30,9 +30,11 @@ add_library(arc INTERFACE
         tests/compile_fail/seam_device_reads_host.cpp
         tests/compile_fail/seam_host_reads_device.cpp
         tests/compile_fail/bind_root_wrong_type.cpp
-        tests/compile_fail/moveonly_bake_output.cpp)
+        tests/compile_fail/moveonly_bake_output.cpp
+        Interop/EnTTInterop.hpp
+        bench/bench.hpp)
 target_include_directories(arc INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/Core)
-target_compile_features(arc INTERFACE cxx_std_20)
+target_compile_features(arc INTERFACE cxx_std_23)
 
 add_library(arc_warnings INTERFACE)
 if(MSVC)
@@ -67,7 +69,8 @@ elseif(ARC_TSAN AND NOT MSVC)
 endif()
 
 # ── тесты (имя таргета сохранено, чтобы не ломать run-конфиг CLion) ──
-add_executable(untitled3 main.cpp)
+add_executable(untitled3 main.cpp
+        tests/ArchGraphTest.cpp)
 add_executable(arc_tests ALIAS untitled3)
 target_link_libraries(untitled3 PRIVATE arc arc_warnings arc_san)
 
@@ -115,7 +118,20 @@ endif()
 if(ARC_BENCH)
     add_executable(arc_bench bench/bench.cpp)
     target_link_libraries(arc_bench PRIVATE arc)
+    target_include_directories(arc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
     if(NOT MSVC)
-        target_compile_options(arc_bench PRIVATE -O3)
+        target_compile_options(arc_bench PRIVATE -O3 -g -march=native)
+    else()
+        target_compile_options(arc_bench PRIVATE /O2)
+    endif()
+
+    # только если таргет arc_entt уже существует
+    if(TARGET arc_entt)
+        add_executable(arc_bench_entt bench/bench_entt.cpp)
+        target_link_libraries(arc_bench_entt PRIVATE arc_entt)
+        target_include_directories(arc_bench_entt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/bench)
+        if(NOT MSVC)
+            target_compile_options(arc_bench_entt PRIVATE -O3 -g -march=native)
+        endif()
     endif()
 endif()

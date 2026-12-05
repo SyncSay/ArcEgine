@@ -402,8 +402,31 @@ public:
     }
     Executor(const Executor&) = delete;
     Executor& operator=(const Executor&) = delete;
-    Executor(Executor&&) = default;
-    Executor& operator=(Executor&&) = default;
+    Executor(Executor&& other) noexcept
+        : plan_(std::move(other.plan_)), storage_(std::move(other.storage_)),
+          scratch_(other.scratch_), ins_buf_(std::move(other.ins_buf_)),
+          out_ptrs_(std::move(other.out_ptrs_)), out_dst_(std::move(other.out_dst_)),
+          root_ptrs_(std::move(other.root_ptrs_)), root_sites_(std::move(other.root_sites_)),
+          roots_bound_(std::move(other.roots_bound_)), slot_live_(std::move(other.slot_live_)) {
+        rebase_storage();
+    }
+    Executor& operator=(Executor&& other) noexcept {
+        if (this != &other) {
+            cleanup();
+            plan_ = std::move(other.plan_);
+            storage_ = std::move(other.storage_);
+            scratch_ = other.scratch_;
+            ins_buf_ = std::move(other.ins_buf_);
+            out_ptrs_ = std::move(other.out_ptrs_);
+            out_dst_ = std::move(other.out_dst_);
+            root_ptrs_ = std::move(other.root_ptrs_);
+            root_sites_ = std::move(other.root_sites_);
+            roots_bound_ = std::move(other.roots_bound_);
+            slot_live_ = std::move(other.slot_live_);
+            rebase_storage();
+        }
+        return *this;
+    }
 
     const ExecutionPlan& plan() const noexcept { return plan_; }
 
@@ -458,7 +481,20 @@ public:
         return { true, 0, nullptr };
     }
 
+    ~Executor() { cleanup(); }
 private:
+    void rebase_storage() noexcept {
+        if (!storage_) return;
+        const uint32_t al = std::max(plan_.scratch_alignment, uint32_t(alignof(std::max_align_t)));
+        auto a = reinterpret_cast<std::uintptr_t>(storage_.get());
+        scratch_ = reinterpret_cast<std::byte*>((a + al - 1) & ~std::uintptr_t(al - 1));
+        for (size_t i = 0; i < plan_.inputs.size(); ++i) {
+            const auto& r = plan_.inputs[i];
+            if (!r.external) ins_buf_[i] = scratch_ + plan_.slot_offsets[r.index];
+        }
+        for (size_t k = 0; k < plan_.nodes.size(); ++k)
+            out_ptrs_[k] = scratch_ + plan_.slot_offsets[plan_.nodes[k].out_slot];
+    }
     // Разрушаем ровно то, что было построено в ЭТОМ run — корректно и при ошибке.
     void cleanup() noexcept {
         for (size_t s = 0; s < slot_live_.size(); ++s)
@@ -473,6 +509,8 @@ private:
     std::vector<void*> ins_buf_, out_ptrs_, out_dst_, root_ptrs_;
     std::vector<std::vector<uint32_t>> root_sites_;
     std::vector<uint8_t> roots_bound_, slot_live_;
+
+
 };
 } // namespace bake
 #endif
