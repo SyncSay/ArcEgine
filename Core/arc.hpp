@@ -51,8 +51,8 @@ namespace arc {
             return true;
         }
         [[nodiscard]] size_t size_approx() const noexcept {
-            size_t t = tail_.load(std::memory_order_acquire);
-            size_t h = head_.load(std::memory_order_acquire);
+            const size_t t = tail_.load(std::memory_order_acquire);
+            const size_t h = head_.load(std::memory_order_acquire);
             return t > h ? t - h : 0;
         }
     private:
