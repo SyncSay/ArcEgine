@@ -2,12 +2,6 @@
 <project version="4">
   <component name="VcsDirectoryMappings">
     <mapping directory="$PROJECT_DIR$" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/corrade-src" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/fastsimd-src" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/freetype-src" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/glfw-src" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/imgui-src" vcs="Git" />
-    <mapping directory="$PROJECT_DIR$/lib/FastNoise2-master/_deps/magnum-src" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/lib/PhysX" vcs="Git" />
   </component>
 </project>
