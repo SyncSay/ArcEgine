@@ -68,11 +68,44 @@ elseif(ARC_TSAN AND NOT MSVC)
     target_link_options(arc_san INTERFACE -fsanitize=thread)
 endif()
 
+#PhysX
+
+add_library(arc_physx INTERFACE)
+
+set(PHYSX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/PhysX/physx")
+
+# SYSTEM подавляет -Wpedantic, -Wshadow, -Wcast-align и др. внутри заголовков PhysX
+target_include_directories(arc_physx SYSTEM INTERFACE "${PHYSX_ROOT}/include")
+
+# Обязательные макросы конфигурации PhysX (без NDEBUG в Release заголовки не скомпилируются)
+target_compile_definitions(arc_physx INTERFACE
+        $<$<CONFIG:Debug>:_DEBUG;PX_DEBUG=1;PX_CHECKED=1;PX_NVTX=0;PX_SUPPORT_PVD=1>
+        $<$<NOT:$<CONFIG:Debug>>:NDEBUG;PX_SUPPORT_PVD=0>
+)
+
+# Автовыбор папки библиотек: debug для Debug-сборки, release для остальных
+set(PHYSX_LIB_DIR "${PHYSX_ROOT}/bin/linux.x86_64/$<IF:$<CONFIG:Debug>,debug,release>")
+target_link_directories(arc_physx INTERFACE "${PHYSX_LIB_DIR}")
+
+# Порядок библиотек критичен для линковщика Linux
+target_link_libraries(arc_physx INTERFACE
+        PhysXExtensions_static_64
+        PhysX_static_64
+        PhysXPvdSDK_static_64
+        PhysXVehicle2_static_64
+        PhysXCharacterKinematic_static_64
+        PhysXCooking_static_64
+        PhysXCommon_static_64
+        PhysXFoundation_static_64
+        pthread
+        dl
+)
+
 # ── тесты (имя таргета сохранено, чтобы не ломать run-конфиг CLion) ──
 add_executable(untitled3 main.cpp
         tests/ArchGraphTest.cpp)
 add_executable(arc_tests ALIAS untitled3)
-target_link_libraries(untitled3 PRIVATE arc arc_warnings arc_san)
+target_link_libraries(untitled3 PRIVATE arc arc_warnings arc_san arc_physx)
 
 # ── Release-оптимизации: только когда не санитайзеры ──
 if(NOT ARC_SANITIZE AND NOT ARC_TSAN)
