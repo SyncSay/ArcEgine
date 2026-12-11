@@ -626,4 +626,319 @@ Level-aware аллокация. Раскладка офсетов по убыв�
 
 ---
 
+
+# Update ArcEgine 0.1.1
+
+### 11.12.2026
+
+**Версия:** 0.1.1 · **Стандарт:** C++20 (собирается как C++23) · **Тип:** header-only
+**Проверено:** GCC 16.2.1, Debug + ASan/UBSan/LSan и Release, 7/7 тестов
+**Полный API:** [DOCS.md](DOCS.md)
+
+---
+
+## 1. Что это
+
+Слой **декларации и оркестрации** игрового движка. Не считает физику, не рендерит,
+не микширует звук. Описывает, как подсистемы зависят друг от друга, и исполняет
+это описание. Тяжёлая работа — во внешних библиотеках (PhysX, FMOD, рендер),
+асинхронность — в `stdexec` (планируется). Сверху — Lua, конфигурирующая граф.
+
+```
+декларация рёбер (Edge + |)  или  динамический граф (bake)
+        ↓  компиляция в план исполнения
+        ↓  привязка корней и выходов
+синхронный детерминированный прогон → заполнение выходных буферов
+```
+
+**Главный тезис:** происхождение данных и границы исполнения известны на этапе
+компиляции. Никаких «структур, которые непонятно откуда взялись».
+
+---
+
+## 2. Быстрый старт
+
+```bash
+# Debug + санитайзеры (разработка)
+cmake -S . -B build-dbg -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DARC_SANITIZE=ON
+cmake --build build-dbg -j
+ctest --test-dir build-dbg --output-on-failure
+
+# Release (замеры, NDEBUG)
+cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build-rel -j
+ctest --test-dir build-rel --output-on-failure
+
+# бенчмарки EnTT
+./build-rel/arc_bench
+```
+
+Для clangd в корне нужен симлинк на compile DB:
+
+```bash
+ln -sf build-dbg/compile_commands.json .
+```
+
+В CLion: **Settings → Build → CMake → Build directory = `build-dbg`**, иначе
+редактор использует свой профиль и не видит флаги.
+
+### Минимальный пример
+
+```cpp
+#include "Core/arc_core.hpp"
+
+struct A { int v; }; struct B { int v; }; struct C { int v; };
+
+auto e1 = arc::edge([](const A& a) { return B{a.v + 1}; });
+auto e2 = arc::edge([](const B& b) { return C{b.v * 2}; });
+
+auto r = A{1} | e1 | e2;          // Derived<C, origins...>, ноль байт сверху
+static_assert(arc::payload_t<decltype(r)>{} == ...);  // тип несёт родословную
+// r.v == 4
+```
+
+```cpp
+#include "Core/bake.hpp"
+
+bake::GraphBuilder gb;
+auto r = gb.add_root<A>("in");
+auto b = gb.add<B>("to_b", [](const A& a){ return B{a.v + 1}; }, r);
+auto c = gb.add<C>("to_c", [](const B& x){ return C{x.v * 2}; }, b);
+gb.mark_output(c);
+
+bake::Executor ex(bake::bake(gb));
+A in{1}; C out{};
+ex.bind_root(r, &in);
+ex.bind_output(c, &out);
+if (auto s = ex.run()) { /* out.v == 4 */ }
+```
+
+---
+
+## 3. Что проверено
+
+| Таргет | Содержание |
+|---|---|
+| `test_core` | 153 проверки: арены, грэйвьярд, команды, происхождение, Edge, bake |
+| `test_entt` | EnTT-интеграция, отложенные мутации, рекламация, Lua-граница |
+| `cf_seam_host_reads_device` | host-ребро не читает device |
+| `cf_seam_device_reads_host` | device-ребро не читает host |
+| `cf_seam_derived_device` | пространство не теряется сквозь `Derived` |
+| `cf_bind_root_wrong_type` | `bind_root` не принимает чужой тип |
+| `cf_moveonly_bake_output` | move-only нельзя положить **выходом** |
+
+`cf_*` — тесты, обязанные **не скомпилироваться**. Проверяется не факт падения
+сборки, а **причина**: `tests/compile_fail/expect.cmake` требует совпадения
+диагностики с ожидаемым маркером и отдельно отбраковывает падение на
+ненайденном `#include`. Без этого compile-fail тесты зеленели бы молча,
+ничего не проверяя.
+
+Оба конфига — Debug+ASan/UBSan/LSan и Release (`NDEBUG`, `-O3`) — 7/7.
+
+---
+
+## 4. Карта проекта
+
+```
+/
+├── CMakeLists.txt
+├── main.cpp                     # бенчмарки EnTT (arc_bench)
+├── README.md / DOCS.md
+│
+├── Core/                        # ЯДРО (зависимости только вниз)
+│   ├── arc.hpp                  # арены, грэйвьярд, команды, мир
+│   ├── arc_core.hpp             # происхождение, политики, Edge, обёртки мира
+│   └── bake.hpp                 # runtime-граф: билдер, план, исполнитель
+│
+├── Interop/
+│   └── EnTTInterop.hpp          # модуль мира поверх entt::registry
+│
+├── bench/
+│   ├── bench.hpp                # микро-каркас
+│   ├── bench.cpp                # бенчмарки arc + bake (не подключён к сборке)
+│   └── bench_entt.cpp           # дублирует main.cpp
+│
+├── tests/
+│   ├── check.hpp                # CHECK / RUN / TEST_SUMMARY (variadic)
+│   ├── test_core.cpp
+│   ├── test_entt.cpp
+│   └── compile_fail/
+│       ├── expect.cmake         # проверка ПРИЧИНЫ падения
+│       ├── seam_host_reads_device.cpp
+│       ├── seam_device_reads_host.cpp
+│       ├── seam_derived_device.cpp
+│       ├── bind_root_wrong_type.cpp
+│       └── moveonly_bake_output.cpp
+│
+└── [легаси, не собирается и не тестируется]
+    ├── GrahpCore.hpp            # старая модель происхождения
+    ├── bake_fusion.hpp          # fusion под старый bake
+    └── tests/ArchGraphTest.cpp  # архив, целиком закомментирован
+```
+
+Направление зависимостей:
+
+```
+arc  ←  arc_core  ←  bake  ←  EnTTInterop
+ │        │           │          └─ entt::registry (внешняя)
+ │        │           └─ ExecutionPlan / Executor
+ │        └─ Edge / Policy / seam_check / persist
+ └─ HotArena / Graveyard / CmdBuffer / World
+```
+
+Ядро не знает про рендер, физику, звук и EnTT.
+
+---
+
+## 5. Два пути описания вычислений
+
+| | Путь A: `Edge + \|` | Путь B: `bake` |
+|---|---|---|
+| Топология | известна при компиляции | динамическая, data-driven |
+| Происхождение | в типе результата | в типе узла + `policy` |
+| Общие подвыражения | нет (дерево) | да (DAG) |
+| Цена | всё инлайнится | один косвенный вызов на узел |
+| Когда | геймплейная композиция | загрузчик сцены, Lua |
+
+Мост между ними — `add_edge` / `add_edge_as`: вызывает **само ребро**, а не его
+функтор, поэтому `seam_check`, происхождение и `drain_lazy` сохраняются.
+
+---
+
+## 6. Ключевые контракты
+
+Нарушение любого из них — UB или сломанная гарантия. Полная сводка — в
+[DOCS.md §7](DOCS.md).
+
+1. **Структурная мутация арен** (`commit` / `unref`) — только в `sync_point`.
+2. **Указатели стабильны внутри фазы.** `grow()` и swap-remove в `unref` их
+   инвалидируют; это и есть граница фазы.
+3. `HotArena<T>` требует `nothrow_move_constructible && nothrow_destructible`.
+4. `Graveyard<T, Cap>`: `Cap` — степень двойки ≥ 2; деструктор `T` не трогает
+   состояние движка.
+5. `CmdBuffer`: команды, добавленные **во время** `flush()`, исполняются на
+   **следующем** `flush()`. Вложенный `flush()` — no-op.
+6. `bake`: `To` требует nothrow-move и nothrow-dtor. `copy_assignable` требуется
+   **только у выходов** — move-only промежуточные узлы легальны.
+7. `Executor::scratch` живёт только внутри `run()`. Асинхронная работа не должна
+   на него ссылаться.
+8. `seam_check`: Host ↔ Device запрещён статически. `Upload` — легальная граница.
+9. `take()` и `persist()` **потребляют** значение. `persist()` требует rvalue.
+10. `~EntityWorld` сливает **всю** очередь `arc::World`, включая чужие команды.
+11. `Graveyard` и `Reclaimer` объявлять **после** `EntityWorld` (умирают раньше).
+12. `World` однопоточный. В Debug проверяется владеющий поток.
+13. Порядок разрушения арен детерминирован — порядок создания типов.
+
+---
+
+## 7. Обработка ошибок
+
+Три зоны с разной политикой:
+
+| Зона | Механизм | Частота |
+|---|---|---|
+| Конфигурация: `bake`, `add_erased`, `bind_*` | `std::invalid_argument` | раз на загрузку |
+| Исполнение: кернелы, `copy_out` | `bool` → `Status{ok, node, what, id}` | каждый кадр |
+| Границы: `seam_check`, типы узлов | `static_assert` | компиляция |
+
+**Исключение обязано быть поймано на границе Lua / C-библиотек.** Раскрутка
+стека через фреймы Lua (собрана как C) — UB. Обёртка `lua_CFunction` ловит всё
+и возвращает код ошибки.
+
+Исключение в команде `CmdBuffer` не приводит к двойному разрушению: очередь
+остаётся целой начиная с упавшей команды, `flushing_` сбрасывается.
+
+---
+
+## 8. Производительность
+
+> ⚠️ **Таблица ниже измерена на 0.1.0, до фиксов.** Две строки заведомо
+> невалидны: `CmdBuffer` больше не использует `std::function`, а `World` сменил
+> контейнер арен. Перемер обязателен.
+
+| Метрика | 0.1.0 (устарело) | 0.1.1 | Комментарий |
+|---|---|---|---|
+| edge pipe | ~0.5 нс | не измерено | композиция инлайнится |
+| executor run | ~3 нс/узел | не измерено | +1 store на узел (`slot_cur_`); cleanup пропускается целиком для тривиальных графов |
+| hotarena create+unref | ~5.35 нс | не измерено | `retire` больше не дренирует кольцо |
+| cmd push+flush | ~3.8 нс (SSO) | **невалидно** | `std::function` убран; монотонная арена + `obj_off` |
+| world arena lookup | ~10.8 нс | **невалидно** | `vector` + индексная карта вместо `unordered_map` значений |
+| bake build (N=256) | ~30 мкс | не измерено | добавилась валидация erased-узлов |
+| entt spawn+destroy | ~33.7 нс | не измерено | путь не менялся |
+| entt view each | ~2.27 нс/сущность | не измерено | путь не менялся |
+
+Перемер:
+
+```bash
+# арены/команды/bake — таргет нужно добавить
+echo 'add_executable(arc_bench_core bench/bench.cpp)
+target_link_libraries(arc_bench_core PRIVATE arc)' >> CMakeLists.txt
+cmake --build build-rel -j --target arc_bench_core && ./build-rel/arc_bench_core
+```
+
+**Методология.** Внутри измеряемого региона должно быть ровно то, что написано
+в подписи. Если цикл включает зачистку или перезаполнение батча — либо выноси
+их наружу, либо называй честно (`spawn+sync+destroy`). Уничтожение сущностей
+внутри `view.each()` — рискованно; собирай id и удаляй отдельным проходом.
+
+Вывод, который от фиксов не зависит: оркестрация — не узкое место. При 100 узлах
+это доли микросекунды на кадр. Реальный выигрыш — в перекрытии подсистем, когда
+появится асинхронный бэкенд.
+
+---
+
+## 9. Известные ограничения
+
+| Ограничение | Деталь |
+|---|---|
+| `Pooled::operator*` в Release | `assert` снят `NDEBUG` → разыменование `nullptr` при невалидном хендле |
+| `arena<T>()` в горячем цикле | хеш + `typeid`; кэшируй ссылку на арену |
+| Generic-лямбды и `add_edge` | `fn_traits` не выводит сигнатуру; используй `add_edge_as<To>` |
+| `PhaseToken` | эпоха ведётся, но нигде не проверяется — пока декоративна |
+| `Policy.phase/domain/tile` | метаданные; `seam_check` читает только `space` |
+| `bake_fusion.hpp` | легаси, не собирается, не тестируется |
+| `main.cpp` ↔ `bench/bench_entt.cpp` | дублируют друг друга, оба с `main()` |
+
+---
+
+## 10. Дорожная карта
+
+| # | Задача | Статус |
+|---|---|---|
+| 1 | Зафиксировать базис: регресс-тесты, честные compile-fail тесты, Debug+ASan и Release | **сделано** (`baseline-v0.1.1`) |
+| 2 | Перемер производительности, обновить §8 | не начато |
+| 3 | Решение по `noexcept`-кернелам (плоский кернел без `try/catch` для nothrow-функторов) | не начато |
+| 4 | `owner_domain`-шов: `seam_check` читает домен | не начато |
+| 5 | Реальные адаптеры: физика → FMOD → PhysX → рендер | не начато |
+| 6 | Асинхронный бэкенд (`stdexec`): план → граф сендеров, владение в operation state | не начато |
+| 7 | Паттерн состояния/обратной связи для симуляции | не начато |
+| 8 | Карантин легаси (`GrahpCore.hpp`, `bake_fusion.hpp`, `ArchGraphTest.cpp`) | не начато |
+
+---
+
+## 11. Changelog 0.1.1
+
+Исправлены нарушения UB и заявленных гарантий. Каждый пункт закрыт регресс-тестом.
+
+| Исправление | Тест |
+|---|---|
+| `Executor::cleanup()` вызывал деструктор **последнего** обитателя слота → при падении кернела в слоте ещё жив предыдущий объект. Введён `slot_cur_` — деструктор того, что реально лежит | `bake_mixed_type_failure` |
+| `CmdBuffer::destroy_range` использовал член `buf_` вместо параметра → разрушение чужих объектов | `cmdbuf_exception_safety` |
+| Payload команды не выравнивался под `alignof(F)` (`sizeof(Header)=24` не кратно 16/64). Добавлен `Header::obj_off` | `cmdbuf_overaligned` |
+| `flush()` не был exception/reentrancy-safe: залипал `flushing_`, двойное разрушение. RAII-guard + префикс `done_`, вложенный flush — no-op | `cmdbuf_exception_safety`, `cmdbuf_nested_flush` |
+| `make_copy_out<To>` инстанцировался в `add<To>` → move-only нельзя было ставить даже промежуточным узлом. Перенесён в `mark_output` | `bake_moveonly_intermediate`, `cf_moveonly_bake_output` |
+| `space_of` сбрасывал пространство в `Host` для `Derived`/`Boxed`/`Pooled`/`Persisted` → `seam_check` обходился через любое ребро | `cf_seam_derived_device` |
+| `HotArena::unref` → `retire` → `drain(64)` вызывал чужой деструктор посреди swap-remove. Дренирование убрано из `retire` | `arena_tiny_graveyard` |
+| `HotArena::clear()` обнулял генерации → ABA: старые хендлы снова становились валидными | `arena_clear_keeps_generations` |
+| Маркер `OriginOverflow` вытеснялся через `Max` шагов → факт обрезки истории терялся. Сделан липким | `origins_marker_sticky` |
+| `Reclaimer` не отключался от сигнала EnTT → реестр переживал рекламатор и стрелял по висячему указателю | `reclaimer_detaches_on_death` |
+| `bind_root`/`bind_output` принимали `nullptr`, `ready()` возвращал `true` | `bake_type_shield` |
+| `add_erased` не валидировал `kernel`/`size`/`align` → Lua могла уронить `run()` | `bake_erased_validation` |
+| Порядок обхода арен был недетерминирован (`unordered_map`) → `vector` + индексная карта | — |
+| Ленивые аллокации: грэйвьярд (было 64 КБ на арену) и буферы команд (было 128 КБ на `World`) | — |
+| Раскладка scratch считалась в `uint32_t` → тихое переполнение. Переведена в `size_t` с проверкой | — |
+| `Status` получил `id` — исходный id узла, а не индекс в плане | `bake_exception_safety` |
+| Тесты разморожены, разнесены на два таргета, подключены к CTest; compile-fail проверяют причину падения | вся сюита |
+
 *Конец документа.*

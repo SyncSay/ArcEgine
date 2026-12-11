@@ -1,13 +1,13 @@
 #include "Interop/EnTTInterop.hpp"
 #include "bench/bench.hpp"
 #include <cstdint>
+#include <vector>
 
 struct Position { float x = 0, y = 0; };
 struct Velocity { float dx = 0, dy = 0; };
 
 int main() {
-    // 1) непосредственный спавн+уничтожение
-    {
+    {   // immediate: спавн + уничтожение
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 1000;
         bench::Run("entt immediate spawn+destroy (ns/op)", [&] {
@@ -18,23 +18,21 @@ int main() {
         }, double(2 * N));
     }
 
-    // 2) отложенный спавн + слив — цена контракта через CmdBuffer
-    {
+    {   // [FIX] имя честное: цикл включает destroy; уничтожение по id, а не внутри view.each()
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 1000;
-        bench::Run("entt deferred spawn+sync (ns/op)", [&] {
+        std::vector<entt::entity> ids;
+        ids.reserve(N);
+        bench::Run("entt deferred spawn+sync+destroy (ns/entity)", [&] {
+            ids.clear();
             for (int i = 0; i < N; ++i)
-                arc::ecs::spawn_deferred(ew, Position{}, Velocity{});
+                ids.push_back(arc::ecs::spawn_deferred(ew, Position{}, Velocity{}));
             w.sync_point();
-            // зачистка, чтобы не росло между итерациями
-            ew.registry().view<Position>().each([&](entt::entity e, Position&) {
-    ew.registry().destroy(e);
-});
+            for (auto e : ids) ew.registry().destroy(e);
         }, double(N));
     }
 
-    // 3) итерация: мультивью (два компонента)
-    {
+    {   // мультивью
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 10000;
         for (int i = 0; i < N; ++i)
@@ -44,50 +42,41 @@ int main() {
             uint64_t s = 0;
             ew.registry().view<Position, Velocity>().each(
                 [&](entt::entity, Position& p, Velocity& v) {
-                    p.x += v.dx; s += static_cast<uint64_t>(p.x);
+                    p.x += v.dx; s += uint64_t(p.x);
                 });
             sink ^= s;
         }, double(N));
         bench::DoNotOptimize(sink);
     }
 
-    // 4) итерация: один компонент (быстрый путь)
-    {
+    {   // один компонент
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 10000;
-        for (int i = 0; i < N; ++i)
-            arc::ecs::spawn(ew, Position{float(i), 0.f});
+        for (int i = 0; i < N; ++i) arc::ecs::spawn(ew, Position{float(i), 0.f});
         uint64_t sink = 0;
         bench::Run("entt view<Position> each (ns/entity)", [&] {
             uint64_t s = 0;
             ew.registry().view<Position>().each(
-                [&](entt::entity, Position& p) {
-                    p.x += 1.f; s += static_cast<uint64_t>(p.x);
-                });
+                [&](entt::entity, Position& p) { p.x += 1.f; s += uint64_t(p.x); });
             sink ^= s;
         }, double(N));
         bench::DoNotOptimize(sink);
     }
 
-    {   // batch: reserve после move, чтобы не ловить реаллокации
+    {   // [FIX] batch готовится ОДИН раз снаружи; копия в spawn_deferred_batch — часть цены API
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 1000;
-        std::vector<std::tuple<Position, Velocity>> batch;
-        batch.reserve(N);
-        for (int i = 0; i < N; ++i) batch.emplace_back(Position{}, Velocity{});
-
-        bench::Run("entt batch spawn+sync (ns/entity)", [&] {
-            auto ids = arc::ecs::spawn_deferred_batch(ew, std::move(batch));
+        std::vector<std::tuple<Position, Velocity>> src;
+        src.reserve(N);
+        for (int i = 0; i < N; ++i) src.emplace_back(Position{}, Velocity{});
+        bench::Run("entt batch spawn+sync+destroy (ns/entity)", [&] {
+            auto ids = arc::ecs::spawn_deferred_batch(ew, src);
             w.sync_point();
             for (auto e : ids) ew.registry().destroy(e);
-            batch.clear();
-            batch.reserve(N);                       // ← ключевая правка
-            for (int i = 0; i < N; ++i) batch.emplace_back(Position{}, Velocity{});
-        }, static_cast<double>(N));
+        }, double(N));
     }
 
-    // 5) владеющая группа — самый быстрый путь для горячих циклов
-    {
+    {   // владеющая группа
         arc::World w; arc::ecs::EntityWorld ew(w);
         const int N = 10000;
         for (int i = 0; i < N; ++i)
@@ -97,7 +86,7 @@ int main() {
         bench::Run("entt owning group each (ns/entity)", [&] {
             uint64_t s = 0;
             grp.each([&](entt::entity, Position& p, Velocity& v) {
-                p.x += v.dx; s += static_cast<uint64_t>(p.x);
+                p.x += v.dx; s += uint64_t(p.x);
             });
             sink ^= s;
         }, double(N));
